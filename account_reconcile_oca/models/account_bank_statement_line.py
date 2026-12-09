@@ -193,10 +193,10 @@ class AccountBankStatementLine(models.Model):
         if line["line_currency_id"] == dest_curr.id:
             amount = line["currency_amount"]
         else:
-            amount = self.company_id.currency_id._convert(
+            amount = self._convert_reconcile_amount(
                 line["amount"],
+                self.company_id.currency_id,
                 dest_curr,
-                self.company_id,
                 self.date,
             )
         return amount
@@ -270,10 +270,10 @@ class AccountBankStatementLine(models.Model):
                     ):
                         currency_amount += line.get("currency_amount")
                     else:
-                        currency_amount += self.company_id.currency_id._convert(
+                        currency_amount += self._convert_reconcile_amount(
                             line["amount"],
+                            self.company_id.currency_id,
                             suspense_currency,
-                            self.company_id,
                             self.date,
                         )
             else:
@@ -1389,6 +1389,30 @@ class AccountBankStatementLine(models.Model):
             self.foreign_currency_id
             or self.journal_id.currency_id
             or self.company_id.currency_id
+        )
+
+    def _convert_reconcile_amount(self, amount, from_currency, to_currency, date):
+        # Between the company currency and the currency of the operation the
+        # bank gave its own rate, and Odoo counts a statement line at that rate.
+        company_currency = self.company_id.currency_id
+        foreign_currency = self.foreign_currency_id
+        if (
+            foreign_currency
+            and self.amount_currency
+            and from_currency != to_currency
+            and {from_currency, to_currency} == {company_currency, foreign_currency}
+        ):
+            if from_currency == foreign_currency:
+                amounts = self._prepare_counterpart_amounts_using_st_line_rate(
+                    foreign_currency, 0.0, amount
+                )
+                return amounts["balance"]
+            amounts = self._prepare_counterpart_amounts_using_st_line_rate(
+                company_currency, amount, amount
+            )
+            return amounts["amount_currency"]
+        return super()._convert_reconcile_amount(
+            amount, from_currency, to_currency, date
         )
 
     def add_multiple_lines(self, domain):

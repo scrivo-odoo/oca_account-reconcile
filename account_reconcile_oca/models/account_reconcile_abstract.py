@@ -36,6 +36,9 @@ class AccountReconcileAbstract(models.AbstractModel):
     def _get_reconcile_currency(self):
         return self.currency_id or self.company_id._currency_id
 
+    def _convert_reconcile_amount(self, amount, from_currency, to_currency, date):
+        return from_currency._convert(amount, to_currency, self.company_id, date)
+
     def _get_reconcile_line(
         self,
         line,
@@ -62,18 +65,18 @@ class AccountReconcileAbstract(models.AbstractModel):
                 elif self.company_id.currency_id == dest_currency:
                     real_currency_amount = amount
                 else:
-                    real_currency_amount = self.company_id.currency_id._convert(
+                    real_currency_amount = self._convert_reconcile_amount(
                         amount,
+                        self.company_id.currency_id,
                         dest_currency,
-                        self.company_id,
                         date,
                     )
                 if (
                     -real_currency_amount > max_amount > 0
                     or -real_currency_amount < max_amount < 0
                 ):
-                    currency_max_amount = self._get_reconcile_currency()._convert(
-                        max_amount, currency, self.company_id, date
+                    currency_max_amount = self._convert_reconcile_amount(
+                        max_amount, self._get_reconcile_currency(), currency, date
                     )
                     amount = currency_max_amount
                     net_amount = -max_amount
