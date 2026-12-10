@@ -193,10 +193,10 @@ class AccountBankStatementLine(models.Model):
         if line["line_currency_id"] == dest_curr.id:
             amount = line["currency_amount"]
         else:
-            amount = self.company_id.currency_id._convert(
+            amount = self._convert_reconcile_amount(
                 line["amount"],
+                self.company_id.currency_id,
                 dest_curr,
-                self.company_id,
                 self.date,
             )
         return amount
@@ -257,7 +257,14 @@ class AccountBankStatementLine(models.Model):
             if line["kind"] != "suspense":
                 new_data.append(line)
                 total_amount += line["amount"]
-                if not line.get("is_exchange_counterpart"):
+                # the exchange row of a row counted in the currency of the suspense
+                # account is a difference of the company currency only; the exchange
+                # row of any other row is part of what that row holds at the rate
+                # of the line
+                if (
+                    not line.get("is_exchange_counterpart")
+                    or line["line_currency_id"] != suspense_currency.id
+                ):
                     # case of statement line with foreign_currency
                     if (
                         line["kind"] == "liquidity"
@@ -270,10 +277,10 @@ class AccountBankStatementLine(models.Model):
                     ):
                         currency_amount += line.get("currency_amount")
                     else:
-                        currency_amount += self.company_id.currency_id._convert(
+                        currency_amount += self._convert_reconcile_amount(
                             line["amount"],
+                            self.company_id.currency_id,
                             suspense_currency,
-                            self.company_id,
                             self.date,
                         )
             else:
@@ -1292,30 +1299,11 @@ class AccountBankStatementLine(models.Model):
         return reconcile_auxiliary_id, new_vals
 
     def _get_exchange_rate_amount(self, amount, currency_amount, currency, line):
-        if self.foreign_currency_id == currency:
-            # take real rate of statement line to compute the exchange rate gain/loss
-            real_rate = self.amount / self.amount_currency
-            to_amount_journal_currency = currency_amount * real_rate
-            to_amount_company_currency = self.currency_id._convert(
-                to_amount_journal_currency,
-                self.company_id.currency_id,
-                self.company_id,
-                self.date,
-            )
-            to_amount = self.company_id.currency_id.round(to_amount_company_currency)
-        elif self.currency_id == currency and not self.foreign_currency_id:
-            liquidity_lines, _suspense_lines, _other_lines = self._seek_for_lines()
-            real_rate = (
-                liquidity_lines[:1].balance / liquidity_lines[:1].amount_currency
-            )
-            to_amount = self.company_id.currency_id.round(currency_amount * real_rate)
-        else:
-            to_amount = currency._convert(
-                currency_amount,
-                self.company_id.currency_id,
-                self.company_id,
-                self.date,
-            )
+        # take the real rate of the statement line to compute the exchange rate
+        # gain/loss, whichever currency of the statement the amount is in
+        to_amount = self._convert_reconcile_amount(
+            currency_amount, currency, self.company_id.currency_id, self.date
+        )
         return self.company_id.currency_id.round(to_amount - amount)
 
     def _compute_exchange_rate(
@@ -1389,6 +1377,46 @@ class AccountBankStatementLine(models.Model):
             self.foreign_currency_id
             or self.journal_id.currency_id
             or self.company_id.currency_id
+        )
+
+    def _convert_reconcile_amount(self, amount, from_currency, to_currency, date):
+        # The statement gives three amounts of one line: the operation, the journal
+        # and the company. Between any two of their currencies the line has its own
+        # rate, and Odoo counts the line at it, through the amount of the journal
+        # (_prepare_counterpart_amounts_using_st_line_rate). It gives two of the
+        # three amounts back, so the chain is walked here for the third as well.
+        if from_currency != to_currency:
+            (
+                operation_amount,
+                operation_currency,
+                journal_amount,
+                journal_currency,
+                company_amount,
+                company_currency,
+            ) = self._get_accounting_amounts_and_currencies()
+            held = {
+                company_currency: abs(company_amount),
+                journal_currency: abs(journal_amount),
+                operation_currency: abs(operation_amount),
+            }
+            if (
+                from_currency in held
+                and to_currency in held
+                and held[from_currency]
+                and held[journal_currency]
+            ):
+                in_journal = amount
+                if from_currency != journal_currency:
+                    in_journal = journal_currency.round(
+                        amount * held[journal_currency] / held[from_currency]
+                    )
+                if to_currency == journal_currency:
+                    return in_journal
+                return to_currency.round(
+                    in_journal * held[to_currency] / held[journal_currency]
+                )
+        return super()._convert_reconcile_amount(
+            amount, from_currency, to_currency, date
         )
 
     def add_multiple_lines(self, domain):
