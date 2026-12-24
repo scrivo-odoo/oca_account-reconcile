@@ -205,3 +205,35 @@ class TestAutoReconcileInvoiceSum(TestAccountReconciliationCommon):
         self.assertEqual(first.payment_state, "paid")
         self.env.invalidate_all()
         self.assertTrue(self._suggested(part, second))
+
+    def test_a_piece_of_the_number_with_the_whole_sum_is_a_suggestion_only(self):
+        bill = self._bill(100)
+        bill.payment_reference = "ORDER-7781"
+        line = self._import(-100, "7781")
+        self.assertFalse(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "not_paid")
+        self.assertTrue(self._suggested(line, bill))
+
+    def test_a_text_that_says_nothing_names_no_document(self):
+        # every open document contains an empty text, and a wildcard of the database
+        # stands for any text; one document is open at a time, as a text that fits
+        # several of them suggests none
+        for text in ("", "   ", "%", "_"):
+            with self.subTest(text=text):
+                bill = self._bill(100)
+                line = self._import(-100, text, partner=bill.partner_id)
+                self.assertFalse(line.is_reconciled)
+                self.assertEqual(bill.payment_state, "not_paid")
+                self.assertFalse(self._suggested(line, bill))
+                bill.button_draft()
+                bill.button_cancel()
+
+    def test_the_whole_number_closes_the_line_in_any_case_and_with_spaces_around(self):
+        for field in ("name", "payment_reference", "ref"):
+            with self.subTest(field=field):
+                bill = self._bill(100)
+                if field != "name":
+                    bill[field] = f"Order-{field}-A"
+                line = self._import(-100, f"  {bill[field].upper()} ")
+                self.assertTrue(line.is_reconciled)
+                self.assertEqual(bill.payment_state, "paid")
