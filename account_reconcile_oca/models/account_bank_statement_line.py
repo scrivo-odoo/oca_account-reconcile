@@ -1086,6 +1086,8 @@ class AccountBankStatementLine(models.Model):
         self.env.cr.execute(query_st)
         done = self.browse()
         suggested = self.browse()
+        # the lines of one import may name the same open document (a payment that went twice): the first one closes it, the others stay open
+        closed_by_a_line = set()
         for statement_line_id, move_line_id in self.env.cr.fetchall():
             record = self.browse(statement_line_id)
             liquidity_lines, _suspense_lines, _other_lines = record._seek_for_lines()
@@ -1115,10 +1117,13 @@ class AccountBankStatementLine(models.Model):
             # The line is closed on its own only when it pays what the document owes;
             # one that does not keeps the document in its data as the suggestion.
             if record.reconcile_data_info.get("can_reconcile"):
+                if move_line_id in closed_by_a_line:
+                    continue
                 if record._pays_what_the_document_owes(
                     self.env["account.move.line"].browse(move_line_id)
                 ):
                     done |= record
+                    closed_by_a_line.add(move_line_id)
                 else:
                     suggested |= record
         return self - done - suggested, done
