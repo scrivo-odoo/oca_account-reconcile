@@ -97,3 +97,26 @@ class TestAutoReconcileInvoiceSum(TestAccountReconciliationCommon):
         line = self._import(-50, bill.name)
         self.assertFalse(line.is_reconciled)
         self.assertEqual(bill.payment_state, "not_paid")
+
+    def test_two_lines_of_one_import_that_name_the_same_bill_close_it_once(self):
+        # a payment that went twice: both lines pay what the bill owes; the second one comes to a bill that the first has closed
+        bill = self._bill(100)
+        statement = self.acc_bank_stmt_model.create(
+            {
+                "journal_id": self.bank_journal_euro.id,
+                "date": time.strftime("%Y-07-15"),
+                "name": "import",
+            }
+        )
+        values = {
+            "name": bill.name,
+            "payment_ref": bill.name,
+            "journal_id": self.bank_journal_euro.id,
+            "statement_id": statement.id,
+            "amount": -100,
+            "date": time.strftime("%Y-07-15"),
+        }
+        lines = self.acc_bank_stmt_line_model.create([values, dict(values)])
+        self.assertEqual(len(lines.filtered("is_reconciled")), 1)
+        self.assertEqual(bill.payment_state, "paid")
+
