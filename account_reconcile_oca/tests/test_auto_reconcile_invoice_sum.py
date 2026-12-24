@@ -174,3 +174,34 @@ class TestAutoReconcileInvoiceSum(TestAccountReconciliationCommon):
         self.assertFalse(part.is_reconciled)
         self.assertFalse(self._suggested(part, bill))
 
+    def test_a_suggestion_of_a_bill_that_a_later_import_closed_is_computed_again(self):
+        # each statement is created by its own call, so the suggestion that the first
+        # one saved is not touched by the second
+        bill = self._bill(100)
+        part = self._import(-40, bill.name)
+        self.assertTrue(self._suggested(part, bill))
+        whole = self._import(-100, bill.name)
+        self.assertTrue(whole.is_reconciled)
+        self.env.invalidate_all()
+        self.assertFalse(self._suggested(part, bill))
+        self.assertFalse(part.can_reconcile)
+
+    def test_a_suggestion_of_a_bill_that_went_back_to_draft_is_computed_again(self):
+        bill = self._bill(100)
+        part = self._import(-40, bill.name)
+        bill.button_draft()
+        self.env.invalidate_all()
+        self.assertFalse(self._suggested(part, bill))
+        self.assertFalse(part.can_reconcile)
+
+    def test_a_line_whose_bill_was_closed_suggests_the_open_one_that_fits_now(self):
+        first = self._bill(100)
+        first.payment_reference = "ORDER-77"
+        part = self._import(-40, "ORDER-77")
+        self.assertTrue(self._suggested(part, first))
+        second = self._bill(100)
+        second.payment_reference = "ORDER-77"
+        self._import(-100, first.name)
+        self.assertEqual(first.payment_state, "paid")
+        self.env.invalidate_all()
+        self.assertTrue(self._suggested(part, second))
