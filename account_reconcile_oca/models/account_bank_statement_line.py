@@ -1084,9 +1084,22 @@ class AccountBankStatementLine(models.Model):
             SQL("max(%s)", SQL.identifier(self.env["account.move.line"]._table, "id")),
         )
         self.env.cr.execute(query_st)
+        # lines that name the same document are taken in an order that does not depend on the plan of the query:
+        # the line of the partner of the document first, then the earlier day, then the older line
+        rows = sorted(
+            self.env.cr.fetchall(),
+            key=lambda row: (
+                not self.browse(row[0]).partner_id,
+                self.browse(row[0]).date,
+                row[0],
+            ),
+        )
         done = self.browse()
         suggested = self.browse()
-        for statement_line_id, move_line_id in self.env.cr.fetchall():
+        # the lines of one import may name the same open document (a payment that went twice): the first one closes it, the others stay open
+        closed_by_a_line = set()
+        suggested_for = {}
+        for statement_line_id, move_line_id in rows:
             record = self.browse(statement_line_id)
             liquidity_lines, _suspense_lines, _other_lines = record._seek_for_lines()
             data = []
@@ -1115,12 +1128,20 @@ class AccountBankStatementLine(models.Model):
             # The line is closed on its own only when it pays what the document owes;
             # one that does not keeps the document in its data as the suggestion.
             if record.reconcile_data_info.get("can_reconcile"):
+                if move_line_id in closed_by_a_line:
+                    continue
                 if record._pays_what_the_document_owes(
                     self.env["account.move.line"].browse(move_line_id)
                 ):
                     done |= record
+                    closed_by_a_line.add(move_line_id)
                 else:
                     suggested |= record
+                    suggested_for[record.id] = move_line_id
+        # a document that another line closed is no suggestion of a line that pays only a part of it: the person would press it and be refused
+        suggested = suggested.filtered(
+            lambda line: suggested_for[line.id] not in closed_by_a_line
+        )
         return self - done - suggested, done
 
     def _pays_what_the_document_owes(self, move_line):

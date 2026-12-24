@@ -97,3 +97,80 @@ class TestAutoReconcileInvoiceSum(TestAccountReconciliationCommon):
         line = self._import(-50, bill.name)
         self.assertFalse(line.is_reconciled)
         self.assertEqual(bill.payment_state, "not_paid")
+
+    def test_two_lines_of_one_import_that_name_the_same_bill_close_it_once(self):
+        # a payment that went twice: both lines pay what the bill owes; the second one comes to a bill that the first has closed
+        bill = self._bill(100)
+        statement = self.acc_bank_stmt_model.create(
+            {
+                "journal_id": self.bank_journal_euro.id,
+                "date": time.strftime("%Y-07-15"),
+                "name": "import",
+            }
+        )
+        values = {
+            "name": bill.name,
+            "payment_ref": bill.name,
+            "journal_id": self.bank_journal_euro.id,
+            "statement_id": statement.id,
+            "amount": -100,
+            "date": time.strftime("%Y-07-15"),
+        }
+        lines = self.acc_bank_stmt_line_model.create([values, dict(values)])
+        self.assertEqual(len(lines.filtered("is_reconciled")), 1)
+        self.assertEqual(bill.payment_state, "paid")
+
+    def _import_lines(self, *lines):
+        """Several lines in one import (one `create`): each is `(amount, text, partner, day)`; the lines are made in the order given."""
+        statement = self.acc_bank_stmt_model.create(
+            {
+                "journal_id": self.bank_journal_euro.id,
+                "date": time.strftime("%Y-07-15"),
+                "name": "import",
+            }
+        )
+        return self.acc_bank_stmt_line_model.create(
+            [
+                {
+                    "name": text,
+                    "payment_ref": text,
+                    "journal_id": self.bank_journal_euro.id,
+                    "statement_id": statement.id,
+                    "amount": amount,
+                    "partner_id": partner.id if partner else False,
+                    "date": time.strftime("%Y-07-") + day,
+                }
+                for amount, text, partner, day in lines
+            ]
+        )
+
+    def test_of_two_lines_that_pay_the_same_bill_the_one_of_its_partner_closes_it(self):
+        bill = self._bill(100)
+        without_partner, with_partner = self._import_lines(
+            (-100, bill.name, None, "15"), (-100, bill.name, bill.partner_id, "15")
+        )
+        self.assertFalse(without_partner.is_reconciled)
+        self.assertTrue(with_partner.is_reconciled)
+
+    def test_of_two_lines_of_one_partner_that_pay_the_same_bill_the_earlier_day_closes_it(
+        self,
+    ):
+        bill = self._bill(100)
+        later, earlier = self._import_lines(
+            (-100, bill.name, bill.partner_id, "20"),
+            (-100, bill.name, bill.partner_id, "10"),
+        )
+        self.assertFalse(later.is_reconciled)
+        self.assertTrue(earlier.is_reconciled)
+
+    def test_a_line_that_was_given_a_bill_as_suggestion_loses_it_when_another_line_closes_it(
+        self,
+    ):
+        bill = self._bill(100)
+        part, whole = self._import_lines(
+            (-40, bill.name, None, "15"), (-100, bill.name, None, "16")
+        )
+        self.assertTrue(whole.is_reconciled)
+        self.assertFalse(part.is_reconciled)
+        self.assertFalse(self._suggested(part, bill))
+
