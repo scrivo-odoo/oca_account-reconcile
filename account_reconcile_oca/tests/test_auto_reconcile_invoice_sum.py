@@ -1,0 +1,99 @@
+# License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
+"""A statement line is closed on its own against an open invoice only when it pays what the invoice still owes.
+
+The automatic reconciliation finds the invoice whose number, reference or payment reference contains the text of the line, and the sign agrees. A short text
+can then name an invoice the line only partly pays (or an unrelated one). The line is closed by itself only when its amount is what the invoice owes;
+otherwise it stays open and the invoice stays in the data of the line as the suggestion the person accepts or not."""
+
+import time
+
+from odoo.tests import tagged
+
+from .test_bank_account_reconcile import TestAccountReconciliationCommon
+
+
+@tagged("post_install", "-at_install")
+class TestAutoReconcileInvoiceSum(TestAccountReconciliationCommon):
+    def _bill(self, amount=100, currency_id=None):
+        return self.create_invoice(
+            currency_id=currency_id or self.currency_euro_id,
+            invoice_amount=amount,
+            move_type="in_invoice",
+        )
+
+    def _import(self, amount, text, partner=None, foreign=None):
+        """A line as an import makes it: the automatic reconciliation runs when it is created.
+
+        `foreign` is the amount in the currency of the document, when the line has one."""
+        statement = self.acc_bank_stmt_model.create(
+            {
+                "journal_id": self.bank_journal_euro.id,
+                "date": time.strftime("%Y-07-15"),
+                "name": "import",
+            }
+        )
+        values = {"partner_id": partner.id} if partner else {}
+        if foreign:
+            values.update(
+                {
+                    "foreign_currency_id": self.currency_usd_id,
+                    "amount_currency": foreign,
+                }
+            )
+        return self.acc_bank_stmt_line_model.create(
+            {
+                **values,
+                "name": text,
+                "payment_ref": text,
+                "journal_id": self.bank_journal_euro.id,
+                "statement_id": statement.id,
+                "amount": amount,
+                "date": time.strftime("%Y-07-15"),
+            }
+        )
+
+    def _suggested(self, line, bill):
+        payable = bill.line_ids.filtered(
+            lambda row: row.account_id.account_type == "liability_payable"
+        )
+        return any(
+            entry.get("kind") == "other" and entry.get("id") == payable.id
+            for entry in line.reconcile_data_info.get("data", [])
+        )
+
+    def test_a_line_that_pays_less_than_the_bill_is_left_open_and_the_bill_is_suggested(
+        self,
+    ):
+        bill = self._bill(100)
+        line = self._import(-40, bill.name)
+        self.assertFalse(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "not_paid")
+        self.assertEqual(bill.amount_residual, 100)
+        self.assertTrue(self._suggested(line, bill))
+
+    def test_a_line_that_pays_what_the_bill_owes_is_closed_on_its_own(self):
+        bill = self._bill(100)
+        line = self._import(-100, bill.name)
+        self.assertTrue(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "paid")
+
+    def test_a_line_that_pays_more_than_the_bill_is_left_open(self):
+        # with a partner on the line the old code closed the bill and put the rest on the
+        # account of the partner
+        bill = self._bill(100)
+        line = self._import(-150, bill.name, partner=bill.partner_id)
+        self.assertFalse(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "not_paid")
+
+    def test_a_line_in_the_currency_of_the_bill_pays_it_when_the_amounts_agree(self):
+        bill = self._bill(100, currency_id=self.currency_usd_id)
+        line = self._import(-50, bill.name, foreign=-100)
+        self.assertTrue(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "paid")
+
+    def test_a_line_whose_currency_is_not_the_currency_of_the_bill_is_left_open(self):
+        # 50 EUR is 100 USD at the rate of the test: the old code closed the bill at the rate
+        bill = self._bill(100, currency_id=self.currency_usd_id)
+        line = self._import(-50, bill.name)
+        self.assertFalse(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "not_paid")
