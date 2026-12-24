@@ -1082,20 +1082,18 @@ class AccountBankStatementLine(models.Model):
         query.add_where(
             SQL("%s in %s", SQL.identifier(self._table, "id"), tuple(self.ids))
         )
+        # The text is looked for as it is: a "%" or a "_" in it is no wildcard, and an
+        # empty text, which every reference contains, names no document.
+        text = SQL("lower(btrim(%s))", SQL.identifier(self._table, "payment_ref"))
         query.add_where(
             SQL(
-                """((
-                %(move_ref)s IS NOT NULL AND %(move_ref)s
-                ILIKE '%%' || %(st_ref)s || '%%'
-            ) OR (
-                %(line_ref)s IS NOT NULL AND %(line_ref)s
-                ILIKE '%%' || %(st_ref)s || '%%'
-            ) OR (
-                %(move_name)s IS NOT NULL AND %(move_name)s
-                ILIKE '%%' || %(st_ref)s || '%%'
-            ))""",
+                """%(text)s != '' AND (
+                position(%(text)s in lower(%(move_ref)s)) > 0
+                OR position(%(text)s in lower(%(line_ref)s)) > 0
+                OR position(%(text)s in lower(%(move_name)s)) > 0
+            )""",
+                text=text,
                 move_ref=SQL.identifier(move._table, "payment_reference"),
-                st_ref=SQL.identifier(self._table, "payment_ref"),
                 line_ref=SQL.identifier(move_line._table, "ref"),
                 move_name=SQL.identifier(move._table, "name"),
             )
@@ -1154,15 +1152,17 @@ class AccountBankStatementLine(models.Model):
                 reconcile_auxiliary_id,
                 record.manual_reference,
             )
-            # The line is closed on its own only when it pays what the document owes;
+            # The line is closed on its own only when its text is the whole number or
+            # reference of the document and it pays what the document owes;
             # one that does not keeps the document in its data as the suggestion
             # (an overpayment without a partner cannot be reconciled and keeps none).
             if record.reconcile_data_info.get("can_reconcile"):
                 if move_line_id in closed_by_a_line:
                     continue
-                if record._pays_what_the_document_owes(
-                    self.env["account.move.line"].browse(move_line_id)
-                ):
+                move_line = self.env["account.move.line"].browse(move_line_id)
+                if record._names_the_document(
+                    move_line
+                ) and record._pays_what_the_document_owes(move_line):
                     done |= record
                     closed_by_a_line.add(move_line_id)
                 else:
@@ -1174,12 +1174,25 @@ class AccountBankStatementLine(models.Model):
         )
         return self - done - suggested, done
 
+    def _names_the_document(self, move_line):
+        """Whether the text of the statement line is the whole number, payment
+        reference or reference of the document, in any case and with spaces around.
+
+        A piece of a number may belong to a document the line has nothing to do with:
+        it is enough for a suggestion and not for closing the line.
+        """
+        self.ensure_one()
+        move = move_line.move_id
+        references = (move.name, move.payment_reference, move_line.ref)
+        return self.payment_ref.strip().lower() in {
+            reference.strip().lower() for reference in references if reference
+        }
+
     def _pays_what_the_document_owes(self, move_line):
         """Whether the amount of the statement line is what the document still owes.
 
-        The text of the line names the document, and the sign agrees, but the sum
-        was never compared: a short text can name a document the line pays in
-        part, or one it has nothing to do with. Such a line is left open for the
+        The text of the line names the document, and the sign agrees, but the line
+        may pay only a part of it. Such a line is left open for the
         person, with the document as the suggestion; a line without a partner that
         pays more than the document owes gets no suggestion, because the rest has no
         account to go to.
