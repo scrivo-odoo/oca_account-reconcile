@@ -1085,6 +1085,7 @@ class AccountBankStatementLine(models.Model):
         )
         self.env.cr.execute(query_st)
         done = self.browse()
+        suggested = self.browse()
         for statement_line_id, move_line_id in self.env.cr.fetchall():
             record = self.browse(statement_line_id)
             liquidity_lines, _suspense_lines, _other_lines = record._seek_for_lines()
@@ -1111,9 +1112,44 @@ class AccountBankStatementLine(models.Model):
                 reconcile_auxiliary_id,
                 record.manual_reference,
             )
+            # The line is closed on its own only when it pays what the document owes;
+            # one that does not keeps the document in its data as the suggestion.
             if record.reconcile_data_info.get("can_reconcile"):
-                done |= record
-        return self - done, done
+                if record._pays_what_the_document_owes(
+                    self.env["account.move.line"].browse(move_line_id)
+                ):
+                    done |= record
+                else:
+                    suggested |= record
+        return self - done - suggested, done
+
+    def _pays_what_the_document_owes(self, move_line):
+        """Whether the amount of the statement line is what the document still owes.
+
+        The text of the line names the document, and the sign agrees, but the sum
+        was never compared: a short text can name a document the line pays in
+        part, or one it has nothing to do with. Such a line is left open, with the
+        document as the suggestion, for the person to accept.
+        """
+        self.ensure_one()
+        foreign = self.foreign_currency_id
+        if foreign and move_line.currency_id == foreign:
+            paid, owed, currency = (
+                self.amount_currency,
+                move_line.amount_residual_currency,
+                foreign,
+            )
+        elif move_line.currency_id == self.currency_id:
+            paid, owed, currency = (
+                self.amount,
+                move_line.amount_residual_currency,
+                self.currency_id,
+            )
+        else:
+            return False
+        return float_is_zero(
+            abs(paid) - abs(owed), precision_rounding=currency.rounding
+        )
 
     def _synchronize_to_moves(self, changed_fields):
         """We want to avoid to change stuff (mainly amounts ) in accounting entries
