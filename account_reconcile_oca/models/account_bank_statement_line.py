@@ -556,12 +556,17 @@ class AccountBankStatementLine(models.Model):
 
     @api.depends("reconcile_data", "is_reconciled")
     def _compute_reconcile_data_info(self):
+        saved = {
+            record.id: json.loads(record.reconcile_data)
+            if isinstance(record.reconcile_data, str)
+            else record.reconcile_data
+            for record in self
+            if record.reconcile_data and not record.is_reconciled
+        }
+        outdated = self._with_closed_counterparts(saved)
         for record in self:
-            if record.reconcile_data and not record.is_reconciled:
-                data = record.reconcile_data
-                if isinstance(data, str):
-                    data = json.loads(data)
-                record.reconcile_data_info = data
+            if record.id in saved and record.id not in outdated:
+                record.reconcile_data_info = saved[record.id]
             elif record.is_reconciled:
                 record.reconcile_data_info = record._default_reconcile_data()
             else:
@@ -570,6 +575,30 @@ class AccountBankStatementLine(models.Model):
             record.can_reconcile = record.reconcile_data_info.get(
                 "can_reconcile", False
             )
+
+    def _with_closed_counterparts(self, saved):
+        """The ids of the lines whose saved data names an entry that cannot be
+        reconciled any more: another line closed it after the data was saved, or it
+        went back to draft, or it is gone."""
+        named = {
+            line_id: {
+                counterpart
+                for entry in data.get("data", [])
+                for counterpart in entry.get("counterpart_line_ids") or []
+            }
+            for line_id, data in saved.items()
+        }
+        counterparts = self.env["account.move.line"].browse(
+            set().union(*named.values())
+        )
+        still_open = set(
+            counterparts.exists()
+            .filtered(
+                lambda line: line.parent_state == "posted" and not line.reconciled
+            )
+            .ids
+        )
+        return {line_id for line_id, ids in named.items() if ids - still_open}
 
     def action_show_move(self):
         self.ensure_one()
@@ -1126,7 +1155,8 @@ class AccountBankStatementLine(models.Model):
                 record.manual_reference,
             )
             # The line is closed on its own only when it pays what the document owes;
-            # one that does not keeps the document in its data as the suggestion.
+            # one that does not keeps the document in its data as the suggestion
+            # (an overpayment without a partner cannot be reconciled and keeps none).
             if record.reconcile_data_info.get("can_reconcile"):
                 if move_line_id in closed_by_a_line:
                     continue
@@ -1149,8 +1179,10 @@ class AccountBankStatementLine(models.Model):
 
         The text of the line names the document, and the sign agrees, but the sum
         was never compared: a short text can name a document the line pays in
-        part, or one it has nothing to do with. Such a line is left open, with the
-        document as the suggestion, for the person to accept.
+        part, or one it has nothing to do with. Such a line is left open for the
+        person, with the document as the suggestion; a line without a partner that
+        pays more than the document owes gets no suggestion, because the rest has no
+        account to go to.
         """
         self.ensure_one()
         foreign = self.foreign_currency_id
