@@ -563,10 +563,13 @@ class AccountBankStatementLine(models.Model):
             for record in self
             if record.reconcile_data and not record.is_reconciled
         }
-        outdated = self._with_closed_counterparts(saved)
+        closed = self._closed_counterparts(saved)
         for record in self:
-            if record.id in saved and record.id not in outdated:
-                record.reconcile_data_info = saved[record.id]
+            data = saved.get(record.id)
+            if data and record.id in closed:
+                data = record._data_without_counterparts(data, closed[record.id])
+            if data:
+                record.reconcile_data_info = data
             elif record.is_reconciled:
                 record.reconcile_data_info = record._default_reconcile_data()
             else:
@@ -576,10 +579,10 @@ class AccountBankStatementLine(models.Model):
                 "can_reconcile", False
             )
 
-    def _with_closed_counterparts(self, saved):
-        """The ids of the lines whose saved data names an entry that cannot be
-        reconciled any more: another line closed it after the data was saved, or it
-        went back to draft, or it is gone."""
+    def _closed_counterparts(self, saved):
+        """By the id of the line, the entries named by its saved data that cannot be
+        reconciled any more: another line closed them after the data was saved, or
+        they went back to draft, or they are gone. A line with none is left out."""
         named = {
             line_id: {
                 counterpart
@@ -598,7 +601,32 @@ class AccountBankStatementLine(models.Model):
             )
             .ids
         )
-        return {line_id for line_id, ids in named.items() if ids - still_open}
+        return {
+            line_id: ids - still_open
+            for line_id, ids in named.items()
+            if ids - still_open
+        }
+
+    def _data_without_counterparts(self, data, closed):
+        """The saved data without the rows of the closed entries, or None when nothing
+        that was suggested or picked is left."""
+        self.ensure_one()
+        dropped = {
+            entry["id"]
+            for entry in data["data"]
+            if closed.intersection(entry.get("counterpart_line_ids") or [])
+        }
+        rows = [
+            entry
+            for entry in data["data"]
+            if entry.get("id") not in dropped
+            and entry.get("original_exchange_line_id") not in dropped
+        ]
+        if not any(entry["kind"] == "other" for entry in rows):
+            return None
+        return self._recompute_suspense_line(
+            rows, data["reconcile_auxiliary_id"], data.get("manual_reference")
+        )
 
     def action_show_move(self):
         self.ensure_one()
@@ -795,8 +823,41 @@ class AccountBankStatementLine(models.Model):
         self._do_auto_reconcile(False)
         self.can_reconcile = self.reconcile_data_info.get("can_reconcile", False)
 
+    def _renew_data_with_closed_counterparts(self):
+        """Save the suggestion anew when an entry of the saved one was closed, and tell
+        whether it was."""
+        self.ensure_one()
+        data = self.reconcile_data
+        if not data or self.is_reconciled:
+            return False
+        if isinstance(data, str):
+            data = json.loads(data)
+        if not self._closed_counterparts({self.id: data}):
+            return False
+        # the computed data may have been read before the entry was closed
+        self.invalidate_recordset(["reconcile_data_info", "can_reconcile"])
+        self.reconcile_data = self.reconcile_data_info
+        return True
+
     def reconcile_bank_line(self):
         self.ensure_one()
+        if self._renew_data_with_closed_counterparts():
+            # An error would roll the new suggestion back, and the next press would
+            # meet the closed entry again.
+            return {
+                "type": "ir.actions.client",
+                "tag": "display_notification",
+                "params": {
+                    "type": "warning",
+                    "sticky": True,
+                    "message": self.env._(
+                        "Nothing was reconciled: a document of this line was closed, "
+                        "reset to draft or deleted in the meantime. Check the new "
+                        "suggestion before you reconcile."
+                    ),
+                    "next": {"type": "ir.actions.act_window_close"},
+                },
+            }
         self.reconcile_mode = self.journal_id.reconcile_mode
         result = getattr(self, f"_reconcile_bank_line_{self.reconcile_mode}")(
             self._prepare_reconcile_line_data(self.reconcile_data_info["data"])
@@ -1184,7 +1245,8 @@ class AccountBankStatementLine(models.Model):
         self.ensure_one()
         move = move_line.move_id
         references = (move.name, move.payment_reference, move_line.ref)
-        return self.payment_ref.strip().lower() in {
+        text = self.payment_ref.strip().lower()
+        return bool(text) and text in {
             reference.strip().lower() for reference in references if reference
         }
 
@@ -1360,7 +1422,7 @@ class AccountBankStatementLine(models.Model):
         self.ensure_one()
         self.move_id.write({"review_state": "todo"})
         if self.can_reconcile and self.journal_id.reconcile_mode == "edit":
-            self.reconcile_bank_line()
+            return self.reconcile_bank_line()
 
     def action_checked(self):
         self.ensure_one()
