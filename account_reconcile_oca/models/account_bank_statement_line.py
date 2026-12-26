@@ -556,11 +556,19 @@ class AccountBankStatementLine(models.Model):
 
     @api.depends("reconcile_data", "is_reconciled")
     def _compute_reconcile_data_info(self):
+        saved = {
+            record.id: json.loads(record.reconcile_data)
+            if isinstance(record.reconcile_data, str)
+            else record.reconcile_data
+            for record in self
+            if record.reconcile_data and not record.is_reconciled
+        }
+        closed = self._closed_counterparts(saved)
         for record in self:
-            if record.reconcile_data and not record.is_reconciled:
-                data = record.reconcile_data
-                if isinstance(data, str):
-                    data = json.loads(data)
+            data = saved.get(record.id)
+            if data and record.id in closed:
+                data = record._data_without_counterparts(data, closed[record.id])
+            if data:
                 record.reconcile_data_info = data
             elif record.is_reconciled:
                 record.reconcile_data_info = record._default_reconcile_data()
@@ -570,6 +578,55 @@ class AccountBankStatementLine(models.Model):
             record.can_reconcile = record.reconcile_data_info.get(
                 "can_reconcile", False
             )
+
+    def _closed_counterparts(self, saved):
+        """By the id of the line, the entries named by its saved data that cannot be
+        reconciled any more: another line closed them after the data was saved, or
+        they went back to draft, or they are gone. A line with none is left out."""
+        named = {
+            line_id: {
+                counterpart
+                for entry in data.get("data", [])
+                for counterpart in entry.get("counterpart_line_ids") or []
+            }
+            for line_id, data in saved.items()
+        }
+        counterparts = self.env["account.move.line"].browse(
+            set().union(*named.values())
+        )
+        still_open = set(
+            counterparts.exists()
+            .filtered(
+                lambda line: line.parent_state == "posted" and not line.reconciled
+            )
+            .ids
+        )
+        return {
+            line_id: ids - still_open
+            for line_id, ids in named.items()
+            if ids - still_open
+        }
+
+    def _data_without_counterparts(self, data, closed):
+        """The saved data without the rows of the closed entries, or None when nothing
+        that was suggested or picked is left."""
+        self.ensure_one()
+        dropped = {
+            entry["id"]
+            for entry in data["data"]
+            if closed.intersection(entry.get("counterpart_line_ids") or [])
+        }
+        rows = [
+            entry
+            for entry in data["data"]
+            if entry.get("id") not in dropped
+            and entry.get("original_exchange_line_id") not in dropped
+        ]
+        if not any(entry["kind"] == "other" for entry in rows):
+            return None
+        return self._recompute_suspense_line(
+            rows, data["reconcile_auxiliary_id"], data.get("manual_reference")
+        )
 
     def action_show_move(self):
         self.ensure_one()
@@ -766,8 +823,41 @@ class AccountBankStatementLine(models.Model):
         self._do_auto_reconcile(False)
         self.can_reconcile = self.reconcile_data_info.get("can_reconcile", False)
 
+    def _renew_data_with_closed_counterparts(self):
+        """Save the suggestion anew when an entry of the saved one was closed, and tell
+        whether it was."""
+        self.ensure_one()
+        data = self.reconcile_data
+        if not data or self.is_reconciled:
+            return False
+        if isinstance(data, str):
+            data = json.loads(data)
+        if not self._closed_counterparts({self.id: data}):
+            return False
+        # the computed data may have been read before the entry was closed
+        self.invalidate_recordset(["reconcile_data_info", "can_reconcile"])
+        self.reconcile_data = self.reconcile_data_info
+        return True
+
     def reconcile_bank_line(self):
         self.ensure_one()
+        if self._renew_data_with_closed_counterparts():
+            # An error would roll the new suggestion back, and the next press would
+            # meet the closed entry again.
+            return {
+                "type": "ir.actions.client",
+                "tag": "display_notification",
+                "params": {
+                    "type": "warning",
+                    "sticky": True,
+                    "message": self.env._(
+                        "Nothing was reconciled: a document of this line was closed, "
+                        "reset to draft or deleted in the meantime. Check the new "
+                        "suggestion before you reconcile."
+                    ),
+                    "next": {"type": "ir.actions.act_window_close"},
+                },
+            }
         self.reconcile_mode = self.journal_id.reconcile_mode
         result = getattr(self, f"_reconcile_bank_line_{self.reconcile_mode}")(
             self._prepare_reconcile_line_data(self.reconcile_data_info["data"])
@@ -1053,20 +1143,18 @@ class AccountBankStatementLine(models.Model):
         query.add_where(
             SQL("%s in %s", SQL.identifier(self._table, "id"), tuple(self.ids))
         )
+        # The text is looked for as it is: a "%" or a "_" in it is no wildcard, and an
+        # empty text, which every reference contains, names no document.
+        text = SQL("lower(btrim(%s))", SQL.identifier(self._table, "payment_ref"))
         query.add_where(
             SQL(
-                """((
-                %(move_ref)s IS NOT NULL AND %(move_ref)s
-                ILIKE '%%' || %(st_ref)s || '%%'
-            ) OR (
-                %(line_ref)s IS NOT NULL AND %(line_ref)s
-                ILIKE '%%' || %(st_ref)s || '%%'
-            ) OR (
-                %(move_name)s IS NOT NULL AND %(move_name)s
-                ILIKE '%%' || %(st_ref)s || '%%'
-            ))""",
+                """%(text)s != '' AND (
+                position(%(text)s in lower(%(move_ref)s)) > 0
+                OR position(%(text)s in lower(%(line_ref)s)) > 0
+                OR position(%(text)s in lower(%(move_name)s)) > 0
+            )""",
+                text=text,
                 move_ref=SQL.identifier(move._table, "payment_reference"),
-                st_ref=SQL.identifier(self._table, "payment_ref"),
                 line_ref=SQL.identifier(move_line._table, "ref"),
                 move_name=SQL.identifier(move._table, "name"),
             )
@@ -1125,14 +1213,17 @@ class AccountBankStatementLine(models.Model):
                 reconcile_auxiliary_id,
                 record.manual_reference,
             )
-            # The line is closed on its own only when it pays what the document owes;
-            # one that does not keeps the document in its data as the suggestion.
+            # The line is closed on its own only when its text is the whole number or
+            # reference of the document and it pays what the document owes;
+            # one that does not keeps the document in its data as the suggestion
+            # (an overpayment without a partner cannot be reconciled and keeps none).
             if record.reconcile_data_info.get("can_reconcile"):
                 if move_line_id in closed_by_a_line:
                     continue
-                if record._pays_what_the_document_owes(
-                    self.env["account.move.line"].browse(move_line_id)
-                ):
+                move_line = self.env["account.move.line"].browse(move_line_id)
+                if record._names_the_document(
+                    move_line
+                ) and record._pays_what_the_document_owes(move_line):
                     done |= record
                     closed_by_a_line.add(move_line_id)
                 else:
@@ -1144,13 +1235,29 @@ class AccountBankStatementLine(models.Model):
         )
         return self - done - suggested, done
 
+    def _names_the_document(self, move_line):
+        """Whether the text of the statement line is the whole number, payment
+        reference or reference of the document, in any case and with spaces around.
+
+        A piece of a number may belong to a document the line has nothing to do with:
+        it is enough for a suggestion and not for closing the line.
+        """
+        self.ensure_one()
+        move = move_line.move_id
+        references = (move.name, move.payment_reference, move_line.ref)
+        text = self.payment_ref.strip().lower()
+        return bool(text) and text in {
+            reference.strip().lower() for reference in references if reference
+        }
+
     def _pays_what_the_document_owes(self, move_line):
         """Whether the amount of the statement line is what the document still owes.
 
-        The text of the line names the document, and the sign agrees, but the sum
-        was never compared: a short text can name a document the line pays in
-        part, or one it has nothing to do with. Such a line is left open, with the
-        document as the suggestion, for the person to accept.
+        The text of the line names the document, and the sign agrees, but the line
+        may pay only a part of it. Such a line is left open for the
+        person, with the document as the suggestion; a line without a partner that
+        pays more than the document owes gets no suggestion, because the rest has no
+        account to go to.
         """
         self.ensure_one()
         foreign = self.foreign_currency_id
@@ -1315,7 +1422,7 @@ class AccountBankStatementLine(models.Model):
         self.ensure_one()
         self.move_id.write({"review_state": "todo"})
         if self.can_reconcile and self.journal_id.reconcile_mode == "edit":
-            self.reconcile_bank_line()
+            return self.reconcile_bank_line()
 
     def action_checked(self):
         self.ensure_one()

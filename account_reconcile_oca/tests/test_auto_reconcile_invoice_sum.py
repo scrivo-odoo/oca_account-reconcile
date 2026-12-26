@@ -174,3 +174,132 @@ class TestAutoReconcileInvoiceSum(TestAccountReconciliationCommon):
         self.assertFalse(part.is_reconciled)
         self.assertFalse(self._suggested(part, bill))
 
+    def test_a_suggestion_of_a_bill_that_a_later_import_closed_is_computed_again(self):
+        # each statement is created by its own call, so the suggestion that the first
+        # one saved is not touched by the second
+        bill = self._bill(100)
+        part = self._import(-40, bill.name)
+        self.assertTrue(self._suggested(part, bill))
+        whole = self._import(-100, bill.name)
+        self.assertTrue(whole.is_reconciled)
+        self.env.invalidate_all()
+        self.assertFalse(self._suggested(part, bill))
+        self.assertFalse(part.can_reconcile)
+
+    def test_a_suggestion_of_a_bill_that_went_back_to_draft_is_computed_again(self):
+        bill = self._bill(100)
+        part = self._import(-40, bill.name)
+        bill.button_draft()
+        self.env.invalidate_all()
+        self.assertFalse(self._suggested(part, bill))
+        self.assertFalse(part.can_reconcile)
+
+    def test_a_line_whose_bill_was_closed_suggests_the_open_one_that_fits_now(self):
+        first = self._bill(100)
+        first.payment_reference = "ORDER-77"
+        part = self._import(-40, "ORDER-77")
+        self.assertTrue(self._suggested(part, first))
+        second = self._bill(100)
+        second.payment_reference = "ORDER-77"
+        self._import(-100, first.name)
+        self.assertEqual(first.payment_state, "paid")
+        self.env.invalidate_all()
+        self.assertTrue(self._suggested(part, second))
+
+    def test_a_piece_of_the_number_with_the_whole_sum_is_a_suggestion_only(self):
+        bill = self._bill(100)
+        bill.payment_reference = "ORDER-7781"
+        line = self._import(-100, "7781")
+        self.assertFalse(line.is_reconciled)
+        self.assertEqual(bill.payment_state, "not_paid")
+        self.assertTrue(self._suggested(line, bill))
+
+    def test_a_text_that_says_nothing_names_no_document(self):
+        # every open document contains an empty text, and a wildcard of the database
+        # stands for any text; one document is open at a time, as a text that fits
+        # several of them suggests none
+        for text in ("", "   ", "%", "_"):
+            with self.subTest(text=text):
+                bill = self._bill(100)
+                line = self._import(-100, text, partner=bill.partner_id)
+                self.assertFalse(line.is_reconciled)
+                self.assertEqual(bill.payment_state, "not_paid")
+                self.assertFalse(self._suggested(line, bill))
+                bill.button_draft()
+                bill.button_cancel()
+
+    def test_the_whole_number_closes_the_line_in_any_case_and_with_spaces_around(self):
+        for field in ("name", "payment_reference", "ref"):
+            with self.subTest(field=field):
+                bill = self._bill(100)
+                if field != "name":
+                    bill[field] = f"Order-{field}-A"
+                line = self._import(-100, f"  {bill[field].upper()} ")
+                self.assertTrue(line.is_reconciled)
+                self.assertEqual(bill.payment_state, "paid")
+
+    def _shown_bill_closed_by_another_import(self, reference):
+        """A line whose saved suggestion is a bill that is paid by now, and another
+        open bill with the same reference."""
+        first = self._bill(100)
+        first.payment_reference = reference
+        part = self._import(-40, reference)
+        self.assertTrue(self._suggested(part, first))
+        second = self._bill(100)
+        second.payment_reference = reference
+        self._import(-100, first.name)
+        self.assertEqual(first.payment_state, "paid")
+        self.env.invalidate_all()
+        return part, second
+
+    def test_the_button_does_not_pay_a_bill_that_was_not_shown(self):
+        for button in ("reconcile_bank_line", "action_to_check"):
+            with self.subTest(button=button):
+                part, second = self._shown_bill_closed_by_another_import(
+                    f"ORDER-{button}"
+                )
+                answer = getattr(part, button)()
+                self.assertFalse(part.is_reconciled)
+                self.assertEqual(second.amount_residual, 100)
+                self.assertTrue(answer["params"]["message"])
+                # the new suggestion is saved, so the next press accepts it
+                self.env.invalidate_all()
+                self.assertTrue(self._suggested(part, second))
+                part.reconcile_bank_line()
+                self.assertTrue(part.is_reconciled)
+                self.assertEqual(second.amount_residual, 60)
+
+    def test_the_button_says_that_the_bill_was_closed_when_no_other_fits(self):
+        bill = self._bill(100)
+        part = self._import(-40, bill.name)
+        self._import(-100, bill.name)
+        self.env.invalidate_all()
+        answer = part.reconcile_bank_line()
+        self.assertTrue(answer["params"]["message"])
+        self.assertFalse(part.is_reconciled)
+
+    def test_the_open_bill_picked_beside_a_closed_one_stays(self):
+        closed, still_open = self._bill(100), self._bill(50)
+        line = self._import(-150, "by hand", partner=closed.partner_id)
+        for bill in (closed, still_open):
+            line._add_account_move_line(
+                bill.line_ids.filtered(
+                    lambda row: row.account_id.account_type == "liability_payable"
+                )
+            )
+        self._import(-100, closed.name)
+        self.env.invalidate_all()
+        self.assertFalse(self._suggested(line, closed))
+        self.assertTrue(self._suggested(line, still_open))
+        self.assertAlmostEqual(
+            sum(entry["amount"] for entry in line.reconcile_data_info["data"]), 0
+        )
+
+    def test_a_text_of_other_white_space_closes_no_document(self):
+        for text, reference in (("\t", " \t "), ("\xa0", "\xa0")):
+            with self.subTest(text=text):
+                bill = self._bill(100)
+                bill.payment_reference = reference
+                line = self._import(-100, text)
+                self.assertFalse(line.is_reconciled)
+                self.assertEqual(bill.payment_state, "not_paid")
